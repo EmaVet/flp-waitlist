@@ -29,19 +29,32 @@ function save() {
 function publicState() { return { guests: db.guests, reports: db.reports, settings: db.settings }; }
 function bump() { db.rev += 1; save(); }
 
-// ---- PIN check with a simple lockout against guessing ----
+// ---- PIN check with lockouts against guessing ----
+// The client IP is the LAST entry of X-Forwarded-For: Railway's proxy adds it, so a caller can't fake it.
+// Per device: 5 wrong PINs locks that IP for 15 minutes.
+// Overall: 30 wrong PINs in an hour (e.g. guessing from many addresses) locks unlocking for 30 minutes,
+// except for addresses that already unlocked today, so staff devices keep working.
 const fails = new Map(); // ip -> {n, until}
-function ipOf(req) { return (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim(); }
+const goodIps = new Map(); // ip -> day key
+let globalFails = [], globalUntil = 0;
+function ipOf(req) {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',').map(x => x.trim()).filter(Boolean);
+  return xff.length ? xff[xff.length - 1] : (req.socket.remoteAddress || '');
+}
 function pinOk(req) {
-  const ip = ipOf(req);
+  const ip = ipOf(req), now = Date.now(), today = melb(now).key;
+  const trusted = goodIps.get(ip) === today;
   const f = fails.get(ip);
-  if (f && f.until > Date.now()) return 'locked';
+  if (f && f.until > now) return 'locked';
+  if (!trusted && globalUntil > now) return 'locked';
   const given = String(req.headers['x-pin'] || '');
   const a = Buffer.from(given), b = Buffer.from(PIN);
   const ok = PIN && a.length === b.length && crypto.timingSafeEqual(a, b);
-  if (ok) { fails.delete(ip); return 'ok'; }
-  const n = (f ? f.n : 0) + 1;
-  fails.set(ip, { n, until: n >= 5 ? Date.now() + 5 * 60000 : 0 });
+  if (ok) { fails.delete(ip); goodIps.set(ip, today); return 'ok'; }
+  const n = (f && f.until <= now && f.n >= 5 ? 0 : (f ? f.n : 0)) + 1;
+  fails.set(ip, { n, until: n >= 5 ? now + 15 * 60000 : 0 });
+  globalFails = globalFails.filter(t => now - t < 60 * 60000); globalFails.push(now);
+  if (globalFails.length >= 30) { globalUntil = now + 30 * 60000; globalFails = []; console.warn('Too many wrong PINs: new unlocks paused for 30 minutes'); }
   return 'bad';
 }
 
